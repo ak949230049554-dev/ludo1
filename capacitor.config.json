@@ -1,8 +1,0 @@
-{
-  "appId": "com.ludoroyal.app",
-  "appName": "Ludo Royal",
-  "webDir": "dist",
-  "android": {
-    "backgroundColor": "#0B1628"
-  }
-}
