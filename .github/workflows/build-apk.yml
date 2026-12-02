@@ -51,6 +51,7 @@ jobs:
         run: |
           WEB_DIR="dist"
           if [ ! -d "$WEB_DIR" ] && [ -d "build" ]; then WEB_DIR="build"; fi
+          export WEB_DIR
           echo "WEB_DIR=$WEB_DIR" >> $GITHUB_ENV
 
           cat <<'EOF' > "$WEB_DIR/native-bt-bridge.js"
