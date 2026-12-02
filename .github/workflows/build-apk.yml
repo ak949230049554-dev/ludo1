@@ -530,7 +530,11 @@ jobs:
           EOF
           npx cap add android
           npx cap sync android
-
+      - name: Set Round App Icon
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          python3 -c "import PIL" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
+          python3 "$GITHUB_WORKSPACE/set-icon.py"
       - name: Add Native Android Bluetooth Code & Permissions
         working-directory: ${{ env.APP_DIR }}
         run: |
