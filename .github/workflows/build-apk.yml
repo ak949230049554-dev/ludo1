@@ -826,6 +826,10 @@ jobs:
               }
           }
           EOF
+      - name: Setup Bluetooth & UI
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          python3 "$GITHUB_WORKSPACE/setup-bt-and-ui.py"
 
       - name: Build Debug APK
         working-directory: ${{ env.APP_DIR }}/android
