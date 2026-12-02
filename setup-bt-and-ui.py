@@ -300,7 +300,7 @@ public class LudoBtBridge {{
                 open(main_act_path, "w", encoding="utf-8").write(act_code)
     print("LudoBtBridge injected into:", pkg_dir)
 
-# 4. WebView JS (Notch fix + Direct BT Modal + Live Dice Sync + 3x Loud Audio Boost)
+# 4. WebView JS (Notch fix + Direct BT + Lock for Next Tap Default + Balanced Dice Audio)
 enhancements_js = r'''(function () {
   if (window.__LUDO_FINAL_READY__) return;
   window.__LUDO_FINAL_READY__ = true;
@@ -354,6 +354,7 @@ enhancements_js = r'''(function () {
   document.body.appendChild(modal);
 
   let connectedPhone = "";
+  let lockModeAutoSelected = false;
   const listEl = modal.querySelector("#lbt-list");
   const statusEl = modal.querySelector("#lbt-status-txt");
 
@@ -371,6 +372,11 @@ enhancements_js = r'''(function () {
             if (window.LudoBT) window.LudoBT.scan();
           }, true);
         }
+      }
+      // Control Panel khulte hi "Lock for Next Tap" ko default select karna
+      if (!lockModeAutoSelected && t.includes("Lock for Next Tap")) {
+        lockModeAutoSelected = true;
+        setTimeout(() => b.click(), 150);
       }
     });
   }
@@ -465,46 +471,50 @@ enhancements_js = r'''(function () {
     }
   };
 
-  // 4. 3x Audio Volume Boost (Game khelte waqt saari awazein 3x tez + clear)
+  // 4. Smart Audio Balance: Background tune normal (1.0x), sirf Dice / SFX tez (3.5x)
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
-      // HTML5 <audio> boost (3.0x + Compressor)
       let sharedCtx = null;
       const origPlay = HTMLMediaElement.prototype.play;
       HTMLMediaElement.prototype.play = function () {
         try {
-          this.volume = 1.0;
-          if (!this.__boosted3x) {
-            this.__boosted3x = true;
-            if (!sharedCtx) sharedCtx = new AC();
-            if (sharedCtx.state === "suspended") sharedCtx.resume();
-            const src = sharedCtx.createMediaElementSource(this);
-            const gain = sharedCtx.createGain();
-            gain.gain.value = 3.0;
-            const comp = sharedCtx.createDynamicsCompressor();
-            src.connect(gain);
-            gain.connect(comp);
-            comp.connect(sharedCtx.destination);
-          } else if (sharedCtx && sharedCtx.state === "suspended") {
-            sharedCtx.resume();
+          const isLongTune = this.loop || (this.duration && this.duration > 2.5);
+          if (isLongTune) {
+            // Background tune / ringtone ko normal rakhein taaki zyada na mare
+            this.volume = 0.7;
+          } else {
+            // Chhote sound effects (dice roll / token move) ko 3.5x tez karein
+            this.volume = 1.0;
+            if (!this.__diceBoosted) {
+              this.__diceBoosted = true;
+              if (!sharedCtx) sharedCtx = new AC();
+              if (sharedCtx.state === "suspended") sharedCtx.resume();
+              const src = sharedCtx.createMediaElementSource(this);
+              const gain = sharedCtx.createGain();
+              gain.gain.value = 3.5;
+              const comp = sharedCtx.createDynamicsCompressor();
+              src.connect(gain);
+              gain.connect(comp);
+              comp.connect(sharedCtx.destination);
+            } else if (sharedCtx && sharedCtx.state === "suspended") {
+              sharedCtx.resume();
+            }
           }
         } catch (e) {}
         return origPlay.apply(this, arguments);
       };
 
-      // Web Audio API (dice/gotiyan/sound effects) 3.0x boost
+      // Web Audio API (dice uchhalne wale synthesized sounds) ko 3.5x tez karein
       const origCreateGain = AC.prototype.createGain;
       AC.prototype.createGain = function () {
         const g = origCreateGain.apply(this, arguments);
-        const origValDesc = Object.getOwnPropertyDescriptor(AudioParam.prototype, "value");
-        if (origValDesc && origValDesc.set) {
-          g.gain.value = 3.0;
-          const origSetVal = g.gain.setValueAtTime.bind(g.gain);
-          g.gain.setValueAtTime = function (v, t) {
-            return origSetVal(Math.min(v * 3.0, 4.0), t);
-          };
-        }
+        const origSetVal = g.gain.setValueAtTime.bind(g.gain);
+        g.gain.setValueAtTime = function (v, t) {
+          // Chhote SFX values ko boost karein, background music ko nahi
+          const boosted = v <= 0.6 ? Math.min(v * 3.5, 2.5) : Math.min(v * 1.4, 2.5);
+          return origSetVal(boosted, t);
+        };
         return g;
       };
     }
@@ -530,4 +540,4 @@ for root in web_roots:
                 f.write(html)
         print("Injected ludo-enhancements.js into:", idx_file)
 
-print("Setup Bluetooth & UI (3x Audio) complete!")
+print("Setup Bluetooth & UI (Balanced Dice Audio + Lock Mode) complete!")
