@@ -40,11 +40,13 @@ jobs:
           fi
           echo "APP_DIR=$APP_DIR" >> $GITHUB_ENV
 
-      - name: Patch PlayLudoMode for Sound & UI
+      - name: Patch PlayLudoMode & Custom Sounds
         working-directory: ${{ env.APP_DIR }}
         run: |
           node << 'EOF'
           const fs = require('fs');
+
+          // 1. PlayLudoMode wrapper (Start Chime + Home button neeche)
           const p = 'src/components/PlayLudoMode.tsx';
           if (fs.existsSync(p)) {
             const code = fs.readFileSync(p, 'utf8');
@@ -68,6 +70,7 @@ jobs:
               (window as any).__IN_PLAY_LUDO = true;
               document.body.classList.add('in-play-ludo');
               if ((window as any).__syncLudoSound) (window as any).__syncLudoSound();
+              if ((window as any).__playLudoStartChime) (window as any).__playLudoStartChime();
               return () => {
                 (window as any).__IN_PLAY_LUDO = false;
                 document.body.classList.remove('in-play-ludo');
@@ -80,8 +83,22 @@ jobs:
           ${exportLines}
           `;
               fs.writeFileSync(p, wrapper, 'utf8');
-              console.log('PlayLudoMode patched successfully!');
+              console.log('PlayLudoMode patched!');
             }
+          }
+
+          // 2. soundEngine.ts me Goti Home, Goti Cut aur Star ke liye alag-alag sound hook
+          const sp = 'src/services/soundEngine.ts';
+          if (fs.existsSync(sp)) {
+            let sc = fs.readFileSync(sp, 'utf8');
+            const patchMethod = (regex, sfxType) => {
+              sc = sc.replace(regex, (m) => `${m}\n    if ((window as any).__playCustomSfx) { (window as any).__playCustomSfx('${sfxType}'); return; }`);
+            };
+            patchMethod(/(^[ \t]*(?:public\s+)?(?:play)?(?:Token)?(?:Home|Finish|Goal)\s*(?:=\s*)?\([^)]*\)\s*(?:=>\s*)?(?::\s*[^{]+)?\{)/gm, 'home');
+            patchMethod(/(^[ \t]*(?:public\s+)?(?:play)?(?:Token)?(?:Cut|Kill|Capture|Knockout|Eliminate)\s*(?:=\s*)?\([^)]*\)\s*(?:=>\s*)?(?::\s*[^{]+)?\{)/gm, 'cut');
+            patchMethod(/(^[ \t]*(?:public\s+)?(?:play)?(?:Token)?(?:Star|Safe|Shield|SafeZone)\s*(?:=\s*)?\([^)]*\)\s*(?:=>\s*)?(?::\s*[^{]+)?\{)/gm, 'star');
+            fs.writeFileSync(sp, sc, 'utf8');
+            console.log('soundEngine.ts patched for Home, Cut, and Star sounds!');
           }
           EOF
 
@@ -108,73 +125,142 @@ jobs:
             const bcChannels = new Map();
             const bleChars = [];
             const bleDevices = [];
-            const audioCtxList = [];
+            const masterGains = [];
 
             function isPlayLudo() {
               return window.__IN_PLAY_LUDO === true || (document.body && document.body.classList.contains('in-play-ludo'));
             }
 
-            // Sound har jagah bajega (Home + Remote), sirf Play Ludo ke andar band rahega
+            // Play Ludo me sound 1.65x tez, baaki jagah normal
             function syncLudoSound() {
-              const muteNow = isPlayLudo();
+              const boost = isPlayLudo() ? 1.65 : 1.0;
+              masterGains.forEach(g => {
+                try { g.gain.value = boost; } catch (e) {}
+              });
               document.querySelectorAll('audio, video').forEach(el => {
                 try {
-                  el.muted = muteNow;
-                  if (muteNow) el.pause();
-                } catch (e) {}
-              });
-              audioCtxList.forEach(item => {
-                try {
-                  if (muteNow) {
-                    if (item.ctx.state === 'running' && item.ctx.suspend) {
-                      item.ctx.suspend().catch(function () {});
-                    }
-                  } else {
-                    if (item.ctx.state === 'suspended' && item.origResume) {
-                      item.origResume().catch(function () {});
-                    }
-                  }
+                  el.muted = false;
+                  el.volume = 1.0;
                 } catch (e) {}
               });
             }
             window.__syncLudoSound = syncLudoSound;
 
-            const OrigAudio = window.Audio;
-            if (OrigAudio) {
-              window.Audio = function (src) {
-                const a = new OrigAudio(src);
-                a.muted = isPlayLudo();
-                return a;
-              };
-              window.Audio.prototype = OrigAudio.prototype;
-            }
-
-            const OrigCtx = window.AudioContext || window.webkitAudioContext;
-            if (OrigCtx) {
-              function WrappedAudioContext(opts) {
-                const ctx = new OrigCtx(opts);
-                const origResume = ctx.resume ? ctx.resume.bind(ctx) : null;
-                audioCtxList.push({ ctx: ctx, origResume: origResume });
-                if (origResume) {
-                  ctx.resume = function () {
-                    if (isPlayLudo()) {
-                      try { ctx.suspend(); } catch (e) {}
-                      return Promise.resolve();
+            // Web Audio API master gain + compressor
+            const OrigConnect = window.AudioNode && window.AudioNode.prototype.connect;
+            const ctxMasterMap = new WeakMap();
+            if (OrigConnect) {
+              window.AudioNode.prototype.connect = function (dest) {
+                try {
+                  if (this.context && dest === this.context.destination && !this.__isMasterNode) {
+                    let master = ctxMasterMap.get(this.context);
+                    if (!master) {
+                      const gain = this.context.createGain();
+                      gain.gain.value = isPlayLudo() ? 1.65 : 1.0;
+                      gain.__isMasterNode = true;
+                      const comp = this.context.createDynamicsCompressor();
+                      comp.__isMasterNode = true;
+                      OrigConnect.call(gain, comp);
+                      OrigConnect.call(comp, this.context.destination);
+                      master = gain;
+                      ctxMasterMap.set(this.context, master);
+                      masterGains.push(gain);
                     }
-                    return origResume();
-                  };
-                }
-                if (isPlayLudo() && ctx.suspend) {
-                  try { ctx.suspend(); } catch (e) {}
-                }
-                return ctx;
-              }
-              WrappedAudioContext.prototype = OrigCtx.prototype;
-              window.AudioContext = WrappedAudioContext;
-              if (window.webkitAudioContext) window.webkitAudioContext = WrappedAudioContext;
+                    const args = Array.prototype.slice.call(arguments);
+                    args[0] = master;
+                    return OrigConnect.apply(this, args);
+                  }
+                } catch (e) {}
+                return OrigConnect.apply(this, arguments);
+              };
             }
 
-            setInterval(syncLudoSound, 200);
+            // 3 Alag-Alag Type Sounds: Goti Home, Goti Cut, aur Star (Safe)
+            window.__playCustomSfx = function (type) {
+              try {
+                const AC = window.AudioContext || window.webkitAudioContext;
+                if (!AC) return;
+                const ctx = new AC();
+                if (ctx.state === 'suspended') ctx.resume().catch(function () {});
+                const now = ctx.currentTime;
+
+                if (type === 'home') {
+                  // Goti Home: Khushi wali victory fanfare
+                  const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+                  notes.forEach(function (f, i) {
+                    const osc = ctx.createOscillator();
+                    const g = ctx.createGain();
+                    osc.type = 'triangle';
+                    osc.frequency.setValueAtTime(f, now + i * 0.08);
+                    g.gain.setValueAtTime(0.001, now + i * 0.08);
+                    g.gain.exponentialRampToValueAtTime(0.45, now + i * 0.08 + 0.02);
+                    g.gain.exponentialRampToValueAtTime(0.001, now + i * 0.08 + 0.28);
+                    osc.connect(g);
+                    g.connect(ctx.destination);
+                    osc.start(now + i * 0.08);
+                    osc.stop(now + i * 0.08 + 0.3);
+                  });
+                  setTimeout(function () { try { ctx.close(); } catch (e) {} }, 1000);
+                } else if (type === 'cut') {
+                  // Goti Cut: Tez neeche girne wali punch/zap aawaz
+                  const osc = ctx.createOscillator();
+                  const g = ctx.createGain();
+                  osc.type = 'sawtooth';
+                  osc.frequency.setValueAtTime(620, now);
+                  osc.frequency.exponentialRampToValueAtTime(110, now + 0.28);
+                  g.gain.setValueAtTime(0.45, now);
+                  g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+                  osc.connect(g);
+                  g.connect(ctx.destination);
+                  osc.start(now);
+                  osc.stop(now + 0.32);
+                  setTimeout(function () { try { ctx.close(); } catch (e) {} }, 500);
+                } else if (type === 'star') {
+                  // Star / Safe: Magical bell sparkle aawaz
+                  const notes = [880, 1174.66, 1760];
+                  notes.forEach(function (f, i) {
+                    const osc = ctx.createOscillator();
+                    const g = ctx.createGain();
+                    osc.type = 'sine';
+                    osc.frequency.setValueAtTime(f, now + i * 0.06);
+                    g.gain.setValueAtTime(0.001, now + i * 0.06);
+                    g.gain.exponentialRampToValueAtTime(0.4, now + i * 0.06 + 0.015);
+                    g.gain.exponentialRampToValueAtTime(0.001, now + i * 0.06 + 0.25);
+                    osc.connect(g);
+                    g.connect(ctx.destination);
+                    osc.start(now + i * 0.06);
+                    osc.stop(now + i * 0.06 + 0.27);
+                  });
+                  setTimeout(function () { try { ctx.close(); } catch (e) {} }, 700);
+                }
+              } catch (e) {}
+            };
+
+            // Play Ludo start hone par game-start aawaz
+            window.__playLudoStartChime = function () {
+              try {
+                const AC = window.AudioContext || window.webkitAudioContext;
+                if (!AC) return;
+                const ctx = new AC();
+                if (ctx.state === 'suspended') ctx.resume().catch(function () {});
+                const notes = [523.25, 659.25, 783.99, 1046.5];
+                const now = ctx.currentTime;
+                notes.forEach(function (freq, idx) {
+                  const osc = ctx.createOscillator();
+                  const g = ctx.createGain();
+                  osc.type = 'triangle';
+                  osc.frequency.setValueAtTime(freq, now + idx * 0.09);
+                  g.gain.setValueAtTime(0.001, now + idx * 0.09);
+                  g.gain.exponentialRampToValueAtTime(0.35, now + idx * 0.09 + 0.02);
+                  g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.09 + 0.24);
+                  osc.connect(g);
+                  g.connect(ctx.destination);
+                  osc.start(now + idx * 0.09);
+                  osc.stop(now + idx * 0.09 + 0.26);
+                });
+                setTimeout(function () { try { ctx.close(); } catch (e) {} }, 900);
+              } catch (e) {}
+            };
 
             function toUint8(val) {
               if (val instanceof Uint8Array) return val;
@@ -382,7 +468,7 @@ jobs:
               } catch (e) {}
             };
 
-            // 4. BT button neeche + Play Ludo ka Home button / top bar neeche
+            // 4. BT button neeche + Play Ludo ka Home button neeche
             window.addEventListener('DOMContentLoaded', function () {
               const style = document.createElement('style');
               style.textContent = `
