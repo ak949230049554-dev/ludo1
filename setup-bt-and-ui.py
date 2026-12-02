@@ -28,7 +28,7 @@ if main_act_files:
     pkg_match = re.search(r"package\s+([a-zA-Z0-9_.]+)", act_code)
     pkg_name = pkg_match.group(1) if pkg_match else "com.ludo.app"
 
-    # 3. Native Java Bluetooth Bridge (Pairing-free Insecure RFCOMM + Only Phones filter)
+    # 3. Native Java Bluetooth Bridge (Pairing-free Insecure RFCOMM)
     bt_java = f"""package {pkg_name};
 
 import android.Manifest;
@@ -300,129 +300,167 @@ public class LudoBtBridge {{
                 open(main_act_path, "w", encoding="utf-8").write(act_code)
     print("LudoBtBridge injected into:", pkg_dir)
 
-# 4. WebView JS (Notch fix + Direct BT + Lock for Next Tap Default + Balanced Dice Audio)
+# 4. WebView JS (Notch fix + Hide BT:Connect + Full Stealth Security Lock 7667984558 + Tune Low / Dice 3.5x)
 enhancements_js = r'''(function () {
   if (window.__LUDO_FINAL_READY__) return;
   window.__LUDO_FINAL_READY__ = true;
 
-  // 1. Top bar ko status bar / notch ke neeche lana taaki screen saaf dikhe
+  // 1. Top bar ko status bar / notch ke neeche lana + Security Modal CSS
   const st = document.createElement("style");
   st.textContent = `
     body, #root, .app-container {
       padding-top: 32px !important;
       box-sizing: border-box !important;
     }
-    #ludo-bt-modal {
-      position: fixed; inset: 0; background: rgba(0,0,0,0.78);
+    #ludo-sec-modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.82);
       display: none; align-items: center; justify-content: center; z-index: 999999;
       font-family: sans-serif;
     }
-    #ludo-bt-card {
-      width: 90%; max-width: 380px; background: #0f172a; color: #fff;
-      border: 1px solid #38bdf8; border-radius: 16px; padding: 16px;
-    }
-    .lbt-row {
-      display: flex; align-items: center; justify-content: space-between;
-      background: #1e293b; padding: 10px 12px; border-radius: 10px; margin-bottom: 8px;
-    }
-    .lbt-btn {
-      background: #22c55e; color: #052e16; border: none; border-radius: 20px;
-      padding: 6px 14px; font-weight: 700; cursor: pointer;
+    #ludo-sec-card {
+      width: 88%; max-width: 340px; background: #0f172a; color: #fff;
+      border: 1px solid #38bdf8; border-radius: 16px; padding: 18px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
     }
   `;
   document.head.appendChild(st);
 
-  // 2. Bluetooth Modal UI (Sirf Mobile Phones + Connected Name)
-  const modal = document.createElement("div");
-  modal.id = "ludo-bt-modal";
-  modal.innerHTML = `
-    <div id="ludo-bt-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <b style="color:#38bdf8;font-size:17px;">Bluetooth Direct Connect</b>
-        <button id="lbt-close" style="background:#334155;color:#fff;border:none;border-radius:8px;padding:4px 10px;font-weight:bold;">X</button>
+  // 2. Security Password Modal (Password: 7667984558)
+  const secModal = document.createElement("div");
+  secModal.id = "ludo-sec-modal";
+  secModal.innerHTML = `
+    <div id="ludo-sec-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <b style="color:#38bdf8;font-size:17px;">🔒 Security</b>
+        <button id="lsec-close" style="background:#334155;color:#fff;border:none;border-radius:8px;padding:4px 10px;font-weight:bold;">X</button>
       </div>
-      <div id="lbt-status-txt" style="font-size:13px;color:#94a3b8;margin-bottom:10px;">
-        Sirf Mobile Phones dikh rahe hain (Pair karne ki zaroorat nahi):
-      </div>
-      <div id="lbt-list" style="max-height:240px;overflow-y:auto;margin-bottom:12px;"></div>
-      <div style="display:flex;gap:8px;">
-        <button id="lbt-scan" style="flex:1;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px;font-weight:700;">Scan Phones</button>
-        <button id="lbt-disc" style="background:#ef4444;color:#fff;border:none;border-radius:10px;padding:10px 14px;font-weight:700;">Disconnect</button>
-      </div>
+      <div style="font-size:13px;color:#94a3b8;margin-bottom:10px;">Aage badhne ke liye password daalein:</div>
+      <input id="lsec-input" type="password" inputmode="numeric" placeholder="Enter Password"
+        style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #475569;background:#1e293b;color:#fff;font-size:16px;margin-bottom:8px;outline:none;" />
+      <div id="lsec-err" style="color:#f87171;font-size:12px;min-height:16px;margin-bottom:10px;"></div>
+      <button id="lsec-ok" style="width:100%;background:#22c55e;color:#052e16;border:none;border-radius:10px;padding:10px;font-weight:700;font-size:15px;">Unlock</button>
     </div>
   `;
-  document.body.appendChild(modal);
+  document.body.appendChild(secModal);
 
-  let connectedPhone = "";
+  const SEC_PASS = "7667984558";
+  let securityUnlocked = false;
+  let pendingSecTarget = null;
   let lockModeAutoSelected = false;
-  const listEl = modal.querySelector("#lbt-list");
-  const statusEl = modal.querySelector("#lbt-status-txt");
 
-  function updateHeaderButtons() {
-    document.querySelectorAll("button").forEach((b) => {
+  const secInput = secModal.querySelector("#lsec-input");
+  const secErr = secModal.querySelector("#lsec-err");
+
+  secModal.querySelector("#lsec-close").onclick = () => {
+    secModal.style.display = "none";
+    pendingSecTarget = null;
+  };
+
+  function checkSecurityPass() {
+    if (secInput.value.trim() === SEC_PASS) {
+      securityUnlocked = true;
+      secErr.textContent = "";
+      secModal.style.display = "none";
+      if (pendingSecTarget) {
+        const tgt = pendingSecTarget;
+        pendingSecTarget = null;
+        tgt.click();
+      }
+    } else {
+      secErr.textContent = "Galat password! Dobara try karein.";
+    }
+  }
+
+  secModal.querySelector("#lsec-ok").onclick = checkSecurityPass;
+  secInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") checkSecurityPass();
+  });
+
+  // 3. UI Cleanup: Hide BT:Connect + Replace all Remote Controller text with Security + Lock Password
+  function updateUI() {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue) continue;
+      let val = node.nodeValue;
+      let changed = false;
+
+      if (/remote\s*controller\s*panel|admin\s*panel|control\s*room|control\s*panel/i.test(val)) {
+        val = val.replace(/remote\s*controller\s*panel|admin\s*panel|control\s*room|control\s*panel/gi, "Security");
+        changed = true;
+      }
+      if (/Phone\s*2\s*[·•-]?\s*Live\s*Turn-Synced\s*Bluetooth\s*Remote/i.test(val)) {
+        val = val.replace(/Phone\s*2\s*[·•-]?\s*Live\s*Turn-Synced\s*Bluetooth\s*Remote/gi, "App Lock & Privacy");
+        changed = true;
+      }
+      if (/Bluetooth\s*Remote/i.test(val)) {
+        val = val.replace(/Bluetooth\s*Remote/gi, "App Lock & Privacy");
+        changed = true;
+      }
+      if (/,\s*plus\s*an\s*optional\s*second-phone\s*remote\s*panel\.?/i.test(val)) {
+        val = val.replace(/,\s*plus\s*an\s*optional\s*second-phone\s*remote\s*panel\.?/gi, ".");
+        changed = true;
+      }
+      if (/Phone\s*1\s*[·•-]\s*/i.test(val)) {
+        val = val.replace(/Phone\s*1\s*[·•-]\s*/gi, "");
+        changed = true;
+      }
+      if (/^Mode\s*B$/i.test(val.trim())) {
+        val = "Locked";
+        changed = true;
+      }
+
+      if (changed) node.nodeValue = val;
+    }
+
+    document.querySelectorAll("button, a, div[role='button'], span").forEach((b) => {
       const t = (b.textContent || "").trim();
-      if (t.includes("Connect Ludo Phone") || t.startsWith("🟢 Connected:")) {
-        b.textContent = connectedPhone ? ("🟢 Connected: " + connectedPhone) : "Connect Ludo Phone";
-        if (!b.__lbtBound) {
-          b.__lbtBound = true;
-          b.addEventListener("click", (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            modal.style.display = "flex";
-            if (window.LudoBT) window.LudoBT.scan();
+
+      // Upar wala red "BT: Connect" aur baaki connect buttons hata dein
+      if (
+        t === "BT: Connect" ||
+        t.startsWith("BT:") ||
+        t.includes("Connect Ludo Phone") ||
+        t.includes("Connect Bluetooth") ||
+        t.startsWith("🟢 Connected:")
+      ) {
+        if (b.tagName === "BUTTON" || b.getAttribute("role") === "button" || b.children.length === 0) {
+          b.style.display = "none";
+        }
+      }
+
+      // Security button/card par password lock lagana
+      if (
+        (t === "Security" || (t.includes("Security") && t.includes("App Lock & Privacy"))) &&
+        !b.closest("#ludo-sec-modal")
+      ) {
+        const targetEl = b.closest("button") || b;
+        if (!targetEl.__secBound) {
+          targetEl.__secBound = true;
+          targetEl.addEventListener("click", (e) => {
+            if (!securityUnlocked) {
+              e.preventDefault();
+              e.stopPropagation();
+              pendingSecTarget = targetEl;
+              secInput.value = "";
+              secErr.textContent = "";
+              secModal.style.display = "flex";
+              setTimeout(() => secInput.focus(), 100);
+            }
           }, true);
         }
       }
+
       // Control Panel khulte hi "Lock for Next Tap" ko default select karna
-      if (!lockModeAutoSelected && t.includes("Lock for Next Tap")) {
+      if (!lockModeAutoSelected && t.includes("Lock for Next Tap") && b.tagName === "BUTTON") {
         lockModeAutoSelected = true;
         setTimeout(() => b.click(), 150);
       }
     });
   }
-  setInterval(updateHeaderButtons, 600);
+  setInterval(updateUI, 400);
 
-  modal.querySelector("#lbt-close").onclick = () => (modal.style.display = "none");
-  modal.querySelector("#lbt-scan").onclick = () => {
-    statusEl.textContent = "Nearby mobile phones khoj raha hai...";
-    if (window.LudoBT) window.LudoBT.scan();
-  };
-  modal.querySelector("#lbt-disc").onclick = () => {
-    if (window.LudoBT) window.LudoBT.disconnect();
-  };
-
-  window.__ludoBtOnDevices = function (devices) {
-    if (!devices || !devices.length) {
-      listEl.innerHTML = '<div style="color:#94a3b8;font-size:13px;padding:8px;">Koi mobile nahi mila. Doosre phone me Bluetooth ON karein aur Scan dabayein.</div>';
-      return;
-    }
-    listEl.innerHTML = devices.map((d) => `
-      <div class="lbt-row">
-        <div>
-          <div style="font-weight:700;font-size:14px;">📱 ${d.name}</div>
-          <div style="font-size:11px;color:#94a3b8;">${d.paired ? "Paired" : "Direct"} • ${d.address}</div>
-        </div>
-        <button class="lbt-btn" data-addr="${d.address}">${connectedPhone === d.name ? "Connected" : "Connect"}</button>
-      </div>
-    `).join("");
-    listEl.querySelectorAll(".lbt-btn").forEach((btn) => {
-      btn.onclick = () => {
-        statusEl.textContent = "Connect ho raha hai...";
-        if (window.LudoBT) window.LudoBT.connect(btn.getAttribute("data-addr"));
-      };
-    });
-  };
-
-  window.__ludoBtOnStatus = function (isConn, name) {
-    connectedPhone = isConn ? name : "";
-    statusEl.textContent = isConn ? ("🟢 Connected: " + name) : "Disconnected. Connect karne ke liye phone chunein.";
-    updateHeaderButtons();
-    if (isConn) {
-      setTimeout(() => { modal.style.display = "none"; }, 700);
-    }
-  };
-
-  // 3. Live Dice & Board Sync (localStorage + BroadcastChannel over Bluetooth)
+  // 4. Live Dice & Board Sync (localStorage + BroadcastChannel over Bluetooth)
   let suppressBridge = false;
   const origSetItem = Storage.prototype.setItem;
   Storage.prototype.setItem = function (k, v) {
@@ -471,7 +509,7 @@ enhancements_js = r'''(function () {
     }
   };
 
-  // 4. Smart Audio Balance: Background tune normal (1.0x), sirf Dice / SFX tez (3.5x)
+  // 5. Smart Audio Balance: Tune kam (0.35), Dice wali awaz wahi tez (3.5x)
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
@@ -481,10 +519,8 @@ enhancements_js = r'''(function () {
         try {
           const isLongTune = this.loop || (this.duration && this.duration > 2.5);
           if (isLongTune) {
-            // Background tune / ringtone ko normal rakhein taaki zyada na mare
-            this.volume = 0.7;
+            this.volume = 0.35;
           } else {
-            // Chhote sound effects (dice roll / token move) ko 3.5x tez karein
             this.volume = 1.0;
             if (!this.__diceBoosted) {
               this.__diceBoosted = true;
@@ -505,13 +541,11 @@ enhancements_js = r'''(function () {
         return origPlay.apply(this, arguments);
       };
 
-      // Web Audio API (dice uchhalne wale synthesized sounds) ko 3.5x tez karein
       const origCreateGain = AC.prototype.createGain;
       AC.prototype.createGain = function () {
         const g = origCreateGain.apply(this, arguments);
         const origSetVal = g.gain.setValueAtTime.bind(g.gain);
         g.gain.setValueAtTime = function (v, t) {
-          // Chhote SFX values ko boost karein, background music ko nahi
           const boosted = v <= 0.6 ? Math.min(v * 3.5, 2.5) : Math.min(v * 1.4, 2.5);
           return origSetVal(boosted, t);
         };
@@ -540,4 +574,4 @@ for root in web_roots:
                 f.write(html)
         print("Injected ludo-enhancements.js into:", idx_file)
 
-print("Setup Bluetooth & UI (Balanced Dice Audio + Lock Mode) complete!")
+print("Final Stealth Security + Audio + BT setup complete!")
