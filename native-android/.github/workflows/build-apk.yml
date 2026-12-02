@@ -1,0 +1,77 @@
+name: Build Ludo Royal APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install Capacitor
+        run: npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 --legacy-peer-deps
+
+      - name: Build Web App
+        run: npm run build
+
+      - name: Add Android Platform
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Add Bluetooth Permissions & Native Bridge
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            if (!xml.includes("BLUETOOTH_CONNECT")) {
+              const perms = [
+                "    <uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />",
+                "    <uses-permission android:name=\"android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />",
+                "    <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" android:maxSdkVersion=\"30\" />",
+                "    <uses-permission android:name=\"android.permission.BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\" />",
+                "    <uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />",
+                "    <uses-permission android:name=\"android.permission.BLUETOOTH_ADVERTISE\" />"
+              ].join("\n");
+              xml = xml.replace("</manifest>", perms + "\n</manifest>");
+              fs.writeFileSync(p, xml, "utf8");
+            }
+          '
+          if [ -f "native-android/MainActivity.java" ]; then
+            mkdir -p android/app/src/main/java/com/ludoroyal/app
+            cp native-android/MainActivity.java android/app/src/main/java/com/ludoroyal/app/MainActivity.java
+          fi
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ludo-Royal-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
