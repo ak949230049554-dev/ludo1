@@ -1161,3 +1161,21 @@ enhancements_js = r'''(function () {
     refreshScreenMode();
   }
 })();
+'''
+
+for root in web_roots:
+    for idx_file in glob.glob(os.path.join(root, "**", "index.html"), recursive=True):
+        folder = os.path.dirname(idx_file)
+        js_out = os.path.join(folder, "ludo-enhancements.js")
+        with open(js_out, "w", encoding="utf-8") as f:
+            f.write(enhancements_js)
+
+        html = open(idx_file, "r", encoding="utf-8", errors="ignore").read()
+        if "ludo-enhancements.js" not in html:
+            if "</body>" in html:
+                html = html.replace("</body>", '<script src="ludo-enhancements.js"></script>\n</body>', 1)
+            else:
+                html += '\n<script src="ludo-enhancements.js"></script>\n'
+            with open(idx_file, "w", encoding="utf-8") as f:
+                f.write(html)
+        print("Injected ludo-enhancements.js into:", idx_file)
