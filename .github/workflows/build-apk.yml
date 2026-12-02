@@ -1,0 +1,601 @@
+name: Build Ludo Royal Bluetooth APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Extract Ludo Royal Zip
+        run: |
+          ZIP_FILE=$(ls *ludo*.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting: $ZIP_FILE"
+            mkdir -p game_src
+            unzip -o "$ZIP_FILE" -d game_src
+            APP_DIR=$(dirname "$(find game_src -maxdepth 2 -name package.json | head -n 1)")
+          else
+            APP_DIR="."
+          fi
+          echo "APP_DIR=$APP_DIR" >> $GITHUB_ENV
+
+      - name: Install and Build Web Game
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm install --legacy-peer-deps
+          npm run build || npx vite build
+
+      - name: Inject Native Bluetooth Web Bridge
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          WEB_DIR="dist"
+          if [ ! -d "$WEB_DIR" ] && [ -d "build" ]; then WEB_DIR="build"; fi
+          echo "WEB_DIR=$WEB_DIR" >> $GITHUB_ENV
+
+          cat <<'EOF' > "$WEB_DIR/native-bt-bridge.js"
+          (function () {
+            let btConnected = false;
+            let btDeviceName = '';
+            let pendingResolve = null;
+            let pendingReject = null;
+            const bcChannels = new Map();
+            const bleChars = [];
+            const bleDevices = [];
+
+            function toUint8(val) {
+              if (val instanceof Uint8Array) return val;
+              if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+              if (val instanceof ArrayBuffer) return new Uint8Array(val);
+              return new TextEncoder().encode(String(val));
+            }
+            function toB64(u8) {
+              let s = '';
+              for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+              return btoa(s);
+            }
+            function fromB64(b64) {
+              const s = atob(b64);
+              const u8 = new Uint8Array(s.length);
+              for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+              return u8;
+            }
+            function sendNative(obj) {
+              if (window.AndroidBT && btConnected) {
+                try {
+                  window.AndroidBT.send(JSON.stringify(obj).replace(/[\r\n]/g, ''));
+                } catch (e) {}
+              }
+            }
+
+            // 1. BroadcastChannel ko Bluetooth se sync karein
+            const OrigBC = window.BroadcastChannel;
+            window.BroadcastChannel = function (name) {
+              const ch = OrigBC ? new OrigBC(name) : {
+                name: name,
+                onmessage: null,
+                _ls: [],
+                addEventListener: function (t, fn) { if (t === 'message') this._ls.push(fn); },
+                removeEventListener: function (t, fn) { this._ls = this._ls.filter(x => x !== fn); },
+                postMessage: function () {},
+                close: function () {}
+              };
+              if (!bcChannels.has(name)) bcChannels.set(name, new Set());
+              bcChannels.get(name).add(ch);
+
+              const origPost = ch.postMessage.bind(ch);
+              ch.postMessage = function (msg) {
+                origPost(msg);
+                sendNative({ t: 'bc', c: name, m: msg });
+              };
+              const origClose = ch.close.bind(ch);
+              ch.close = function () {
+                if (bcChannels.has(name)) bcChannels.get(name).delete(ch);
+                origClose();
+              };
+              return ch;
+            };
+
+            // 2. Web Bluetooth (navigator.bluetooth) ko Native Bluetooth se jodein
+            function makeEmitter() {
+              const map = {};
+              return {
+                addEventListener: function (ev, fn) {
+                  if (!map[ev]) map[ev] = [];
+                  if (!map[ev].includes(fn)) map[ev].push(fn);
+                },
+                removeEventListener: function (ev, fn) {
+                  if (map[ev]) map[ev] = map[ev].filter(f => f !== fn);
+                },
+                dispatchEvent: function (ev) {
+                  const list = map[ev.type] || [];
+                  list.forEach(fn => { try { fn(ev); } catch (e) {} });
+                  return true;
+                }
+              };
+            }
+
+            function makeCharacteristic(uuid, service) {
+              const em = makeEmitter();
+              const ch = Object.assign(em, {
+                uuid: uuid || '0000ffe1-0000-1000-8000-00805f9b34fb',
+                service: service,
+                value: null,
+                properties: { read: true, write: true, writeWithoutResponse: true, notify: true, indicate: true },
+                startNotifications: function () { return Promise.resolve(ch); },
+                stopNotifications: function () { return Promise.resolve(ch); },
+                readValue: function () { return Promise.resolve(ch.value || new DataView(new ArrayBuffer(0))); },
+                writeValue: function (val) {
+                  sendNative({ t: 'ble', u: ch.uuid, d: toB64(toUint8(val)) });
+                  return Promise.resolve();
+                },
+                writeValueWithResponse: function (val) { return ch.writeValue(val); },
+                writeValueWithoutResponse: function (val) { return ch.writeValue(val); }
+              });
+              bleChars.push(ch);
+              return ch;
+            }
+
+            function makeDevice(name) {
+              const em = makeEmitter();
+              const gatt = {
+                connected: true,
+                connect: function () { gatt.connected = true; return Promise.resolve(gatt); },
+                disconnect: function () {
+                  gatt.connected = false;
+                  if (window.AndroidBT) window.AndroidBT.disconnect();
+                },
+                getPrimaryService: function (uuid) {
+                  const svc = {
+                    uuid: uuid || '0000ffe0-0000-1000-8000-00805f9b34fb',
+                    getCharacteristic: function (cu) { return Promise.resolve(makeCharacteristic(cu, svc)); },
+                    getCharacteristics: function () { return Promise.resolve([makeCharacteristic(null, svc)]); }
+                  };
+                  return Promise.resolve(svc);
+                },
+                getPrimaryServices: function () {
+                  return gatt.getPrimaryService().then(s => [s]);
+                }
+              };
+              const dev = Object.assign(em, {
+                id: 'native-bt-peer',
+                name: name || 'Ludo Phone',
+                gatt: gatt
+              });
+              gatt.device = dev;
+              bleDevices.push(dev);
+              return dev;
+            }
+
+            try {
+              Object.defineProperty(navigator, 'bluetooth', {
+                configurable: true,
+                value: {
+                  getAvailability: function () { return Promise.resolve(true); },
+                  requestDevice: function () {
+                    if (btConnected) return Promise.resolve(makeDevice(btDeviceName));
+                    return new Promise(function (resolve, reject) {
+                      pendingResolve = resolve;
+                      pendingReject = reject;
+                      if (window.AndroidBT) window.AndroidBT.openMenu();
+                      else reject(new Error('Native Bluetooth ready nahi hai'));
+                    });
+                  }
+                }
+              });
+            } catch (e) {}
+
+            // 3. Native Android se aane wale events aur messages
+            function updateBadge(text, bg) {
+              const btn = document.getElementById('native-bt-pill');
+              if (btn) {
+                btn.textContent = text;
+                btn.style.background = bg;
+              }
+            }
+
+            window.__onNativeBTEvent = function (type, info) {
+              if (type === 'connected') {
+                btConnected = true;
+                btDeviceName = info || 'Phone';
+                updateBadge('BT: ' + btDeviceName.slice(0, 10), '#15803d');
+                if (pendingResolve) {
+                  const r = pendingResolve;
+                  pendingResolve = null;
+                  pendingReject = null;
+                  r(makeDevice(btDeviceName));
+                }
+              } else if (type === 'waiting') {
+                updateBadge('BT: Waiting...', '#b45309');
+              } else if (type === 'disconnected' || type === 'error') {
+                btConnected = false;
+                updateBadge('BT: Connect', '#b91c1c');
+                bleDevices.forEach(d => {
+                  if (d.gatt) d.gatt.connected = false;
+                  d.dispatchEvent({ type: 'gattserverdisconnected', target: d });
+                });
+                if (pendingReject && type === 'error') {
+                  const rj = pendingReject;
+                  pendingResolve = null;
+                  pendingReject = null;
+                  rj(new Error(info || 'Bluetooth failed'));
+                }
+              }
+            };
+
+            window.__onNativeBTMessage = function (raw) {
+              try {
+                const pkt = JSON.parse(raw);
+                if (pkt.t === 'bc') {
+                  const set = bcChannels.get(pkt.c);
+                  if (set) {
+                    set.forEach(ch => {
+                      const ev = new MessageEvent('message', { data: pkt.m });
+                      if (typeof ch.onmessage === 'function') ch.onmessage(ev);
+                      if (ch._ls) ch._ls.forEach(fn => fn(ev));
+                      else if (ch.dispatchEvent) ch.dispatchEvent(ev);
+                    });
+                  }
+                } else if (pkt.t === 'ble') {
+                  const u8 = fromB64(pkt.d);
+                  const dv = new DataView(u8.buffer);
+                  bleChars.forEach(ch => {
+                    ch.value = dv;
+                    const ev = { type: 'characteristicvaluechanged', target: ch };
+                    ch.dispatchEvent(ev);
+                    if (typeof ch.oncharacteristicvaluechanged === 'function') ch.oncharacteristicvaluechanged(ev);
+                  });
+                }
+              } catch (e) {}
+            };
+
+            // 4. Screen par chhota BT Connect button
+            window.addEventListener('DOMContentLoaded', function () {
+              if (!window.AndroidBT) return;
+              const btn = document.createElement('button');
+              btn.id = 'native-bt-pill';
+              btn.textContent = 'BT: Connect';
+              btn.style.cssText = 'position:fixed;top:10px;right:10px;z-index:2147483647;background:#b91c1c;color:#fff;border:1px solid rgba(255,255,255,0.35);border-radius:999px;padding:6px 12px;font:700 12px sans-serif;box-shadow:0 2px 10px rgba(0,0,0,0.45);';
+              btn.onclick = function () { window.AndroidBT.openMenu(); };
+              document.body.appendChild(btn);
+            });
+          })();
+          EOF
+
+          node -e "
+            const fs = require('fs');
+            const p = process.env.WEB_DIR + '/index.html';
+            let h = fs.readFileSync(p, 'utf8');
+            if (!h.includes('native-bt-bridge.js')) {
+              h = h.replace(/<head([^>]*)>/i, '<head\$1><script src=\"./native-bt-bridge.js\"></script>');
+              fs.writeFileSync(p, h, 'utf8');
+            }
+          "
+
+      - name: Setup Capacitor Android
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 --legacy-peer-deps
+          rm -f capacitor.config.ts capacitor.config.json
+          rm -rf android
+          cat <<EOF > capacitor.config.json
+          {
+            "appId": "com.satish.ludoroyal",
+            "appName": "Ludo Royal",
+            "webDir": "${{ env.WEB_DIR }}"
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
+
+      - name: Add Native Android Bluetooth Code & Permissions
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const p = 'android/app/src/main/AndroidManifest.xml';
+            let m = fs.readFileSync(p, 'utf8');
+            const perms = [
+              '<uses-permission android:name=\"android.permission.BLUETOOTH\" android:maxSdkVersion=\"30\" />',
+              '<uses-permission android:name=\"android.permission.BLUETOOTH_ADMIN\" android:maxSdkVersion=\"30\" />',
+              '<uses-permission android:name=\"android.permission.BLUETOOTH_CONNECT\" />',
+              '<uses-permission android:name=\"android.permission.BLUETOOTH_SCAN\" />',
+              '<uses-permission android:name=\"android.permission.BLUETOOTH_ADVERTISE\" />',
+              '<uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />',
+              '<uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />'
+            ].join('\n    ');
+            if (!m.includes('BLUETOOTH_CONNECT')) {
+              m = m.replace('<application', perms + '\n    <application');
+              fs.writeFileSync(p, m, 'utf8');
+            }
+          "
+
+          mkdir -p android/app/src/main/java/com/satish/ludoroyal
+          cat <<'EOF' > android/app/src/main/java/com/satish/ludoroyal/MainActivity.java
+          package com.satish.ludoroyal;
+
+          import android.Manifest;
+          import android.annotation.SuppressLint;
+          import android.app.AlertDialog;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothManager;
+          import android.bluetooth.BluetoothServerSocket;
+          import android.bluetooth.BluetoothSocket;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import android.widget.Toast;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.UUID;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          public class MainActivity extends BridgeActivity {
+              private static final UUID APP_UUID = UUID.fromString("8ce255c0-200a-11e0-ac64-0800200c9a66");
+              private volatile BluetoothSocket activeSocket;
+              private volatile BluetoothServerSocket serverSocket;
+              private final ExecutorService sendExec = Executors.newSingleThreadExecutor();
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().addJavascriptInterface(new NativeBT(), "AndroidBT");
+                  }
+                  ensureBtPermissions();
+              }
+
+              @Override
+              public void onDestroy() {
+                  closeAll(false);
+                  sendExec.shutdownNow();
+                  super.onDestroy();
+              }
+
+              private boolean ensureBtPermissions() {
+                  List<String> needed = new ArrayList<>();
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+                      }
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.BLUETOOTH_SCAN);
+                      }
+                  } else {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                      }
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), 101);
+                      return false;
+                  }
+                  return true;
+              }
+
+              private BluetoothAdapter getBtAdapter() {
+                  BluetoothManager bm = (BluetoothManager) getSystemService(BLUETOOTH_SERVICE);
+                  return bm != null ? bm.getAdapter() : null;
+              }
+
+              private void showToast(String msg) {
+                  runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+              }
+
+              private void sendJsEvent(String type, String info) {
+                  runOnUiThread(() -> {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          WebView wv = getBridge().getWebView();
+                          String js = "window.__onNativeBTEvent && window.__onNativeBTEvent("
+                                  + JSONObject.quote(type) + ","
+                                  + JSONObject.quote(info == null ? "" : info) + ");";
+                          wv.evaluateJavascript(js, null);
+                      }
+                  });
+              }
+
+              private void sendJsMessage(String msg) {
+                  runOnUiThread(() -> {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          WebView wv = getBridge().getWebView();
+                          String js = "window.__onNativeBTMessage && window.__onNativeBTMessage("
+                                  + JSONObject.quote(msg) + ");";
+                          wv.evaluateJavascript(js, null);
+                      }
+                  });
+              }
+
+              private synchronized void closeAll(boolean notifyJs) {
+                  try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
+                  try { if (activeSocket != null) activeSocket.close(); } catch (Exception ignored) {}
+                  serverSocket = null;
+                  activeSocket = null;
+                  if (notifyJs) sendJsEvent("disconnected", "");
+              }
+
+              @SuppressLint("MissingPermission")
+              private void startServer(BluetoothAdapter adapter) {
+                  closeAll(false);
+                  new Thread(() -> {
+                      try {
+                          serverSocket = adapter.listenUsingRfcommWithServiceRecord("LudoRoyalBT", APP_UUID);
+                          sendJsEvent("waiting", "");
+                          showToast("Host chalu! Ab dusre phone se Join karein");
+                          BluetoothSocket sock = serverSocket.accept();
+                          try { serverSocket.close(); } catch (Exception ignored) {}
+                          serverSocket = null;
+                          activeSocket = sock;
+                          String name = sock.getRemoteDevice() != null ? sock.getRemoteDevice().getName() : "Phone";
+                          sendJsEvent("connected", name);
+                          showToast("Connected: " + name);
+                          readLoop(sock);
+                      } catch (Exception e) {
+                          sendJsEvent("error", e.getMessage());
+                      }
+                  }).start();
+              }
+
+              @SuppressLint("MissingPermission")
+              private void showPairedPicker(BluetoothAdapter adapter) {
+                  Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+                  if (bonded == null || bonded.isEmpty()) {
+                      showToast("Pehle dono phone ko Bluetooth Settings me Pair karein");
+                      return;
+                  }
+                  List<BluetoothDevice> list = new ArrayList<>(bonded);
+                  String[] names = new String[list.size()];
+                  for (int i = 0; i < list.size(); i++) {
+                      String n = list.get(i).getName();
+                      names[i] = (n != null && !n.isEmpty() ? n : list.get(i).getAddress());
+                  }
+                  new AlertDialog.Builder(MainActivity.this)
+                          .setTitle("Host Phone Chunein")
+                          .setItems(names, (d, which) -> connectToDevice(list.get(which)))
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              @SuppressLint("MissingPermission")
+              private void connectToDevice(BluetoothDevice dev) {
+                  closeAll(false);
+                  String devName = dev.getName() != null ? dev.getName() : dev.getAddress();
+                  showToast("Connecting to " + devName + "...");
+                  new Thread(() -> {
+                      try {
+                          BluetoothSocket sock = dev.createRfcommSocketToServiceRecord(APP_UUID);
+                          sock.connect();
+                          activeSocket = sock;
+                          sendJsEvent("connected", devName);
+                          showToast("Connected: " + devName);
+                          readLoop(sock);
+                      } catch (Exception e) {
+                          sendJsEvent("error", e.getMessage());
+                          showToast("Connect fail! Pehle 1st phone par Host dabayein");
+                      }
+                  }).start();
+              }
+
+              private void readLoop(BluetoothSocket sock) {
+                  try (BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = br.readLine()) != null) {
+                          sendJsMessage(line);
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (activeSocket == sock) closeAll(true);
+                  }
+              }
+
+              public class NativeBT {
+                  @JavascriptInterface
+                  public void openMenu() {
+                      runOnUiThread(() -> {
+                          if (!ensureBtPermissions()) {
+                              showToast("Bluetooth permission Allow karke dobara tap karein");
+                              return;
+                          }
+                          BluetoothAdapter adapter = getBtAdapter();
+                          if (adapter == null || !adapter.isEnabled()) {
+                              showToast("Pehle phone ka Bluetooth ON karein");
+                              return;
+                          }
+                          String[] opts = new String[]{
+                                  "1. Host Game (Board Phone)",
+                                  "2. Join Phone (Remote Phone)",
+                                  "3. Disconnect"
+                          };
+                          new AlertDialog.Builder(MainActivity.this)
+                                  .setTitle("Ludo Royal Bluetooth")
+                                  .setItems(opts, (d, which) -> {
+                                      if (which == 0) startServer(adapter);
+                                      else if (which == 1) showPairedPicker(adapter);
+                                      else closeAll(true);
+                                  })
+                                  .setNegativeButton("Close", null)
+                                  .show();
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void send(String msg) {
+                      sendExec.execute(() -> {
+                          try {
+                              BluetoothSocket sock = activeSocket;
+                              if (sock != null && sock.isConnected()) {
+                                  OutputStream os = sock.getOutputStream();
+                                  os.write((msg + "\n").getBytes(StandardCharsets.UTF_8));
+                                  os.flush();
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void disconnect() {
+                      closeAll(true);
+                  }
+              }
+          }
+          EOF
+
+      - name: Fix Kotlin Duplicate Class
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          cat <<'EOF' >> android/build.gradle
+
+          allprojects {
+              configurations.all {
+                  resolutionStrategy.eachDependency { details ->
+                      if (details.requested.group == 'org.jetbrains.kotlin' && (details.requested.name == 'kotlin-stdlib-jdk7' || details.requested.name == 'kotlin-stdlib-jdk8')) {
+                          details.useVersion '1.8.22'
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ludo-Royal-Bluetooth-APK
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
