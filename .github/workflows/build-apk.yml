@@ -40,6 +40,51 @@ jobs:
           fi
           echo "APP_DIR=$APP_DIR" >> $GITHUB_ENV
 
+      - name: Patch PlayLudoMode for Sound & UI
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const p = 'src/components/PlayLudoMode.tsx';
+          if (fs.existsSync(p)) {
+            const code = fs.readFileSync(p, 'utf8');
+            const hasDefault = /export\s+default\b/.test(code);
+            const hasNamed = /export\s+(?:const|function|class)\s+PlayLudoMode\b/.test(code) || /export\s*\{[^}]*\bPlayLudoMode\b/.test(code);
+            if (hasDefault || hasNamed) {
+              fs.writeFileSync('src/components/PlayLudoModeInner.tsx', code, 'utf8');
+              const importLine = hasNamed
+                ? `import { PlayLudoMode as InnerComp } from './PlayLudoModeInner';`
+                : `import InnerComp from './PlayLudoModeInner';`;
+              const exportLines = (hasNamed && hasDefault)
+                ? `export { WrappedPlayLudoMode as PlayLudoMode };\nexport default WrappedPlayLudoMode;`
+                : hasNamed
+                  ? `export { WrappedPlayLudoMode as PlayLudoMode };`
+                  : `export default WrappedPlayLudoMode;`;
+              const wrapper = `import React, { useEffect } from 'react';
+          ${importLine}
+
+          function WrappedPlayLudoMode(props: any) {
+            useEffect(() => {
+              (window as any).__IN_PLAY_LUDO = true;
+              document.body.classList.add('in-play-ludo');
+              if ((window as any).__syncLudoSound) (window as any).__syncLudoSound();
+              return () => {
+                (window as any).__IN_PLAY_LUDO = false;
+                document.body.classList.remove('in-play-ludo');
+                if ((window as any).__syncLudoSound) (window as any).__syncLudoSound();
+              };
+            }, []);
+            return <InnerComp {...props} />;
+          }
+
+          ${exportLines}
+          `;
+              fs.writeFileSync(p, wrapper, 'utf8');
+              console.log('PlayLudoMode patched successfully!');
+            }
+          }
+          EOF
+
       - name: Install and Build Web Game
         working-directory: ${{ env.APP_DIR }}
         run: |
@@ -63,6 +108,73 @@ jobs:
             const bcChannels = new Map();
             const bleChars = [];
             const bleDevices = [];
+            const audioCtxList = [];
+
+            function isPlayLudo() {
+              return window.__IN_PLAY_LUDO === true || (document.body && document.body.classList.contains('in-play-ludo'));
+            }
+
+            // Sound har jagah bajega (Home + Remote), sirf Play Ludo ke andar band rahega
+            function syncLudoSound() {
+              const muteNow = isPlayLudo();
+              document.querySelectorAll('audio, video').forEach(el => {
+                try {
+                  el.muted = muteNow;
+                  if (muteNow) el.pause();
+                } catch (e) {}
+              });
+              audioCtxList.forEach(item => {
+                try {
+                  if (muteNow) {
+                    if (item.ctx.state === 'running' && item.ctx.suspend) {
+                      item.ctx.suspend().catch(function () {});
+                    }
+                  } else {
+                    if (item.ctx.state === 'suspended' && item.origResume) {
+                      item.origResume().catch(function () {});
+                    }
+                  }
+                } catch (e) {}
+              });
+            }
+            window.__syncLudoSound = syncLudoSound;
+
+            const OrigAudio = window.Audio;
+            if (OrigAudio) {
+              window.Audio = function (src) {
+                const a = new OrigAudio(src);
+                a.muted = isPlayLudo();
+                return a;
+              };
+              window.Audio.prototype = OrigAudio.prototype;
+            }
+
+            const OrigCtx = window.AudioContext || window.webkitAudioContext;
+            if (OrigCtx) {
+              function WrappedAudioContext(opts) {
+                const ctx = new OrigCtx(opts);
+                const origResume = ctx.resume ? ctx.resume.bind(ctx) : null;
+                audioCtxList.push({ ctx: ctx, origResume: origResume });
+                if (origResume) {
+                  ctx.resume = function () {
+                    if (isPlayLudo()) {
+                      try { ctx.suspend(); } catch (e) {}
+                      return Promise.resolve();
+                    }
+                    return origResume();
+                  };
+                }
+                if (isPlayLudo() && ctx.suspend) {
+                  try { ctx.suspend(); } catch (e) {}
+                }
+                return ctx;
+              }
+              WrappedAudioContext.prototype = OrigCtx.prototype;
+              window.AudioContext = WrappedAudioContext;
+              if (window.webkitAudioContext) window.webkitAudioContext = WrappedAudioContext;
+            }
+
+            setInterval(syncLudoSound, 200);
 
             function toUint8(val) {
               if (val instanceof Uint8Array) return val;
@@ -270,14 +382,38 @@ jobs:
               } catch (e) {}
             };
 
-            // 4. Screen par chhota BT Connect button
+            // 4. BT button neeche + Play Ludo ka Home button / top bar neeche
             window.addEventListener('DOMContentLoaded', function () {
+              const style = document.createElement('style');
+              style.textContent = `
+                #native-bt-pill {
+                  position: fixed;
+                  top: 78px;
+                  right: 12px;
+                  z-index: 2147483647;
+                  background: #b91c1c;
+                  color: #fff;
+                  border: 1px solid rgba(255,255,255,0.35);
+                  border-radius: 999px;
+                  padding: 6px 12px;
+                  font: 700 12px sans-serif;
+                  box-shadow: 0 2px 10px rgba(0,0,0,0.45);
+                }
+                body.in-play-ludo #root {
+                  padding-top: 26px !important;
+                  box-sizing: border-box !important;
+                }
+              `;
+              document.head.appendChild(style);
+
               if (!window.AndroidBT) return;
               const btn = document.createElement('button');
               btn.id = 'native-bt-pill';
               btn.textContent = 'BT: Connect';
-              btn.style.cssText = 'position:fixed;top:10px;right:10px;z-index:2147483647;background:#b91c1c;color:#fff;border:1px solid rgba(255,255,255,0.35);border-radius:999px;padding:6px 12px;font:700 12px sans-serif;box-shadow:0 2px 10px rgba(0,0,0,0.45);';
-              btn.onclick = function () { window.AndroidBT.openMenu(); };
+              btn.onclick = function (e) {
+                e.stopPropagation();
+                window.AndroidBT.openMenu();
+              };
               document.body.appendChild(btn);
             });
           })();
@@ -346,11 +482,15 @@ jobs:
           import android.content.pm.PackageManager;
           import android.os.Build;
           import android.os.Bundle;
+          import android.view.View;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebView;
           import android.widget.Toast;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowInsetsCompat;
           import com.getcapacitor.BridgeActivity;
           import org.json.JSONObject;
           import java.io.BufferedReader;
@@ -373,6 +513,14 @@ jobs:
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  View rootView = findViewById(android.R.id.content);
+                  if (rootView != null) {
+                      ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, insets) -> {
+                          Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                          v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                          return insets;
+                      });
+                  }
                   if (getBridge() != null && getBridge().getWebView() != null) {
                       getBridge().getWebView().addJavascriptInterface(new NativeBT(), "AndroidBT");
                   }
